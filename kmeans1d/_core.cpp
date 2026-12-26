@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <numeric>
-#include <unordered_map>
 #include <vector>
 
 using namespace std;
@@ -13,55 +11,70 @@ using namespace std;
 /*
  *  Internal implementation of the SMAWK algorithm.
  */
-template <typename T>
+template <typename T, typename Lookup>
 void _smawk(
         const vector<size_t>& rows,
         const vector<size_t>& cols,
-        const function<T(size_t, size_t)>& lookup,
+        const Lookup& lookup,
         vector<size_t>* result) {
     // Recursion base case
-    if (rows.size() == 0) return;
+    const size_t num_rows = rows.size();
+    if (num_rows == 0) return;
 
     // ********************************
     // * REDUCE
     // ********************************
 
     vector<size_t> _cols;  // Stack of surviving columns
+    vector<T> _col_vals;   // Cached lookup(rows[idx], _cols[idx]) values
+    _cols.reserve(num_rows);
+    _col_vals.reserve(num_rows);
     for (size_t col : cols) {
-        while (true) {
-            if (_cols.size() == 0) break;
+        while (!_cols.empty()) {
             size_t row = rows[_cols.size() - 1];
-            if (lookup(row, col) >= lookup(row, _cols.back()))
+            if (_col_vals.size() < _cols.size()) {
+                _col_vals.push_back(lookup(row, _cols.back()));
+            }
+            if (lookup(row, col) >= _col_vals.back())
                 break;
             _cols.pop_back();
+            _col_vals.pop_back();
         }
-        if (_cols.size() < rows.size())
+        if (_cols.size() < num_rows)
             _cols.push_back(col);
     }
 
     // Call recursively on odd-indexed rows
     vector<size_t> odd_rows;
-    for (size_t i = 1; i < rows.size(); i += 2) {
+    odd_rows.reserve(num_rows / 2);
+    for (size_t i = 1; i < num_rows; i += 2) {
         odd_rows.push_back(rows[i]);
     }
-    _smawk(odd_rows, _cols, lookup, result);
-
-    unordered_map<size_t, size_t> col_idx_lookup;
-    for (size_t idx = 0; idx < _cols.size(); ++idx) {
-        col_idx_lookup[_cols[idx]] = idx;
-    }
+    _smawk<T>(odd_rows, _cols, lookup, result);
 
     // ********************************
     // * INTERPOLATE
     // ********************************
 
-    // Fill-in even-indexed rows
+    // Fill-in even-indexed rows. _cols is strictly increasing, so we advance
+    // the search window monotonically instead of building a hash table.
+    const size_t num_cols = _cols.size();
     size_t start = 0;
-    for (size_t r = 0; r < rows.size(); r += 2) {
+    for (size_t r = 0; r < num_rows; r += 2) {
         size_t row = rows[r];
-        size_t stop = _cols.size() - 1;
-        if (r < rows.size() - 1)
-            stop = col_idx_lookup[(*result)[rows[r + 1]]];
+        size_t stop = num_cols - 1;
+        if (r < num_rows - 1) {
+            size_t target = (*result)[rows[r + 1]];
+            if (target >= _cols[start]) {
+                stop = start;
+                while (stop < num_cols && _cols[stop] < target) {
+                    ++stop;
+                }
+            } else {
+                stop = static_cast<size_t>(
+                    lower_bound(_cols.begin(), _cols.end(), target) - _cols.begin());
+            }
+        }
         size_t argmin = _cols[start];
         T min = lookup(row, argmin);
         for (size_t c = start + 1; c <= stop; ++c) {
@@ -80,19 +93,13 @@ void _smawk(
  *  Interface for the SMAWK algorithm, for finding the minimum value in each row
  *  of an implicitly-defined totally monotone matrix.
  */
-template <typename T>
-vector<size_t> smawk(
-        const size_t num_rows,
-        const size_t num_cols,
-        const function<T(size_t, size_t)>& lookup) {
-    vector<size_t> result;
-    result.resize(num_rows);
-    vector<size_t> rows(num_rows);
-    iota(begin(rows), end(rows), 0);
-    vector<size_t> cols(num_cols);
-    iota(begin(cols), end(cols), 0);
-    _smawk<T>(rows, cols, lookup, &result);
-    return result;
+template <typename T, typename Lookup>
+void smawk(
+        const vector<size_t>& rows,
+        const vector<size_t>& cols,
+        const Lookup& lookup,
+        vector<size_t>* result) {
+    _smawk<T>(rows, cols, lookup, result);
 }
 
 /*
@@ -115,21 +122,29 @@ class CostCalculator {
         for (size_t i = 0; i < n; ++i) {
             mean += (vec[i] - mean) / (i + 1);
         }
-        cumsum.push_back(0.0);
-        cumsum2.push_back(0.0);
+        cumsum.resize(n + 1);
+        cumsum2.resize(n + 1);
+        cumsum[0] = 0.0;
+        cumsum2[0] = 0.0;
+        double acc = 0.0;
+        double acc2 = 0.0;
         for (size_t i = 0; i < n; ++i) {
             double x = vec[i] - mean;
-            cumsum.push_back(x + cumsum[i]);
-            cumsum2.push_back(x * x + cumsum2[i]);
+            acc = x + acc;
+            acc2 = x * x + acc2;
+            cumsum[i + 1] = acc;
+            cumsum2[i + 1] = acc2;
         }
     }
 
-    double calc(size_t i, size_t j) {
+    inline double calc(size_t i, size_t j) const {
         if (j < i) return 0.0;
-        double mu = (cumsum[j + 1] - cumsum[i]) / (j - i + 1);
+        double sum = cumsum[j + 1] - cumsum[i];
+        double count = static_cast<double>(j - i + 1);
+        double mu = sum / count;
         double result = cumsum2[j + 1] - cumsum2[i];
-        result += (j - i + 1) * (mu * mu);
-        result -= (2 * mu) * (cumsum[j + 1] - cumsum[i]);
+        result += count * (mu * mu);
+        result -= (2.0 * mu) * sum;
         return result;
     }
 };
@@ -211,26 +226,33 @@ void cluster(
     // Algorithm as presented in section 2.2 of (Gronlund et al., 2017).
 
     CostCalculator cost_calculator(sorted_array, n);
-    Matrix<double> D(k, n);
+    vector<double> prev_D(n);
+    vector<double> curr_D(n);
     Matrix<size_t> T(k, n);
 
     for (size_t i = 0; i < n; ++i) {
-        D.set(0, i, cost_calculator.calc(0, i));
+        prev_D[i] = cost_calculator.calc(0, i);
         T.set(0, i, 0);
     }
 
+    vector<size_t> rows(n);
+    iota(begin(rows), end(rows), 0);
+    vector<size_t> cols(rows);
+    vector<size_t> row_argmins(n);
+
     for (size_t k_ = 1; k_ < k; ++k_) {
-        auto C = [&D, &k_, &cost_calculator](size_t i, size_t j) -> double {
+        const vector<double>& prev_row = prev_D;
+        auto C = [&prev_row, &cost_calculator](size_t i, size_t j) -> double {
             size_t col = i < j - 1 ? i : j - 1;
-            return D.get(k_ - 1, col) + cost_calculator.calc(j, i);
+            return prev_row[col] + cost_calculator.calc(j, i);
         };
-        vector<size_t> row_argmins = smawk<double>(n, n, C);
-        for (size_t i = 0; i < row_argmins.size(); ++i) {
+        smawk<double>(rows, cols, C, &row_argmins);
+        for (size_t i = 0; i < n; ++i) {
             size_t argmin = row_argmins[i];
-            double min = C(i, argmin);
-            D.set(k_, i, min);
+            curr_D[i] = C(i, argmin);
             T.set(k_, i, argmin);
         }
+        prev_D.swap(curr_D);
     }
 
     // ***************************************************
